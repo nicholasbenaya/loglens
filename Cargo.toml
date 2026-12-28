@@ -1,0 +1,16 @@
+[package]
+name = "loglens"
+version = "0.1.0"
+edition = "2021"
+description = "Parallel HTTP access log and anomaly detection engine"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+memmap2 = "0.9"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"

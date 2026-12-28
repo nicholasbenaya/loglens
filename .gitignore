@@ -1,0 +1,15 @@
+target/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+node_modules/
+.venv/
+data/
+secrets/
+*.pem
+*.key
+*.crt
+credentials*.json
