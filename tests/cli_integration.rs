@@ -149,3 +149,36 @@ fn cli_end_to_end_json_and_fail_on_anomaly_exit_code() {
     assert!(stdout_str.contains("LogLens Analysis Report"));
     assert!(stdout_str.contains("POST /login"));
 }
+
+#[test]
+fn rejects_directory_input_cleanly_and_handles_max_window_secs() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let err = analyze_files(&[dir.path()], &AnalysisConfig::default())
+        .expect_err("directory must fail cleanly");
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "unexpected error: {err}"
+    );
+
+    let mut log_file = NamedTempFile::new().expect("create temp log");
+    writeln!(
+        log_file,
+        "{{\"timestamp\":1791640800,\"client_ip\":\"198.51.100.77\",\"method\":\"GET\",\"path\":\"/api/x\",\"status\":502,\"latency_ms\":1e306}}"
+    )
+    .unwrap();
+
+    let out = Command::new(loglens_bin())
+        .arg(log_file.path())
+        .args(["--format", "json", "--window-secs", "18446744073709551615"])
+        .output()
+        .expect("run loglens with u64::MAX window");
+    assert!(
+        out.status.success(),
+        "expected success, got {:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: AnalysisReport =
+        serde_json::from_slice(&out.stdout).expect("valid JSON output");
+    assert_eq!(parsed.total_requests, 1);
+}

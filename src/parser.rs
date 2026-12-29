@@ -4,6 +4,10 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
 
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+const MIN_EPOCH_SEC: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
+const MAX_EPOCH_SEC: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogRecord {
     pub timestamp_sec: i64,
@@ -55,6 +59,9 @@ pub fn parse_line(raw: &[u8]) -> Result<LogRecord, LineOutcome> {
     if trimmed.is_empty() {
         return Err(LineOutcome::Empty);
     }
+    if trimmed.len() > MAX_LINE_BYTES {
+        return Err(LineOutcome::Malformed);
+    }
 
     if trimmed.first() == Some(&b'{') {
         parse_json_line(trimmed).ok_or(LineOutcome::Malformed)
@@ -76,7 +83,7 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
 
 pub fn normalize_ip(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.is_empty() || s == "-" {
+    if s.is_empty() || s == "-" || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
     if let Some(rest) = s.strip_prefix('[') {
@@ -134,6 +141,21 @@ fn is_valid_method(method: &str) -> bool {
             .all(|b| b.is_ascii_alphabetic() || b == b'_')
 }
 
+fn normalize_epoch_i128(val: i128) -> Option<i64> {
+    let abs = val.unsigned_abs();
+    let secs = if abs >= 1_000_000_000_000_000_000 {
+        val.div_euclid(1_000_000_000)
+    } else if abs >= 1_000_000_000_000_000 {
+        val.div_euclid(1_000_000)
+    } else if abs >= 100_000_000_000 {
+        val.div_euclid(1_000)
+    } else {
+        val
+    };
+    let secs = i64::try_from(secs).ok()?;
+    (MIN_EPOCH_SEC..=MAX_EPOCH_SEC).contains(&secs).then_some(secs)
+}
+
 fn normalize_epoch_number(val: f64) -> Option<i64> {
     if !val.is_finite() {
         return None;
@@ -148,7 +170,11 @@ fn normalize_epoch_number(val: f64) -> Option<i64> {
     } else {
         val
     };
-    Some(secs.floor() as i64)
+    let floored = secs.floor();
+    if !floored.is_finite() || floored < MIN_EPOCH_SEC as f64 || floored > MAX_EPOCH_SEC as f64 {
+        return None;
+    }
+    Some(floored as i64)
 }
 
 fn parse_timestamp_str(raw: &str) -> Option<i64> {
@@ -169,6 +195,9 @@ fn parse_timestamp_str(raw: &str) -> Option<i64> {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt_str) {
             return Some(ndt.and_utc().timestamp());
         }
+    }
+    if let Ok(int_val) = s.parse::<i128>() {
+        return normalize_epoch_i128(int_val);
     }
     if let Ok(num) = s.parse::<f64>() {
         return normalize_epoch_number(num);
@@ -257,8 +286,9 @@ fn parse_duration_str(raw: &str, default_unit: DurationUnit) -> Option<f64> {
         (s, mult)
     };
     let val = num_part.trim().parse::<f64>().ok()?;
-    if val.is_finite() && val >= 0.0 {
-        Some(val * multiplier)
+    let scaled = val * multiplier;
+    if val >= 0.0 && scaled.is_finite() && scaled >= 0.0 {
+        Some(scaled)
     } else {
         None
     }
@@ -314,8 +344,8 @@ impl<'de> Deserialize<'de> for JsonScalar {
 impl JsonScalar {
     fn to_timestamp_sec(&self) -> Option<i64> {
         match self {
-            JsonScalar::Int(v) => normalize_epoch_number(*v as f64),
-            JsonScalar::Uint(v) => normalize_epoch_number(*v as f64),
+            JsonScalar::Int(v) => normalize_epoch_i128(*v as i128),
+            JsonScalar::Uint(v) => normalize_epoch_i128(*v as i128),
             JsonScalar::Float(v) => normalize_epoch_number(*v),
             JsonScalar::Str(s) => parse_timestamp_str(s),
         }
@@ -343,9 +373,18 @@ impl JsonScalar {
             DurationUnit::Seconds => 1000.0,
         };
         match self {
-            JsonScalar::Int(v) if *v >= 0 => Some(*v as f64 * mult),
-            JsonScalar::Uint(v) => Some(*v as f64 * mult),
-            JsonScalar::Float(v) if v.is_finite() && *v >= 0.0 => Some(*v * mult),
+            JsonScalar::Int(v) if *v >= 0 => {
+                let scaled = *v as f64 * mult;
+                scaled.is_finite().then_some(scaled)
+            }
+            JsonScalar::Uint(v) => {
+                let scaled = *v as f64 * mult;
+                scaled.is_finite().then_some(scaled)
+            }
+            JsonScalar::Float(v) if *v >= 0.0 => {
+                let scaled = *v * mult;
+                scaled.is_finite().then_some(scaled)
+            }
             JsonScalar::Str(s) => parse_duration_str(s, default_unit),
             _ => None,
         }
@@ -476,8 +515,7 @@ fn parse_request_line(req: &str) -> Option<(String, String)> {
 }
 
 fn parse_nginx_line(bytes: &[u8]) -> Option<LogRecord> {
-    let cow = String::from_utf8_lossy(bytes);
-    let line = cow.trim();
+    let line = std::str::from_utf8(bytes).ok()?.trim();
 
     let (ip_token, rest) = split_first_ws(line)?;
     let client_ip = normalize_ip(ip_token)?;
@@ -691,5 +729,35 @@ mod tests {
                 .sum();
             assert_eq!(parsed_count, 3, "mismatch for target_chunks={n}");
         }
+    }
+
+    #[test]
+    fn rejects_oversized_lines_invalid_utf8_and_control_char_ips() {
+        let mut huge_nginx = br#"127.0.0.1 - - [10/Oct/2026:13:55:36 +0000] "GET /"#.to_vec();
+        huge_nginx.resize(MAX_LINE_BYTES + 1, b'a');
+        huge_nginx.extend_from_slice(br#" HTTP/1.1" 200 10"#);
+        assert_eq!(parse_line(&huge_nginx), Err(LineOutcome::Malformed));
+
+        let bad_utf8_ip = b"\xff\xfe - - [10/Oct/2026:13:55:36 +0000] \"GET / HTTP/1.1\" 200 10";
+        assert_eq!(parse_line(bad_utf8_ip), Err(LineOutcome::Malformed));
+
+        let ansi_ip = br#"{"timestamp":1791640536,"client_ip":"\u001b[31m1.2.3.4","method":"GET","path":"/","status":200}"#;
+        assert_eq!(parse_line(ansi_ip), Err(LineOutcome::Malformed));
+        assert_eq!(normalize_ip("1.2.3.4 extra"), None);
+    }
+
+    #[test]
+    fn handles_epoch_precision_and_overflowing_durations() {
+        let ns_json = br#"{"ts":1791640536999999999,"ip":"1.2.3.4","method":"GET","path":"/","status":200}"#;
+        assert_eq!(parse_line(ns_json).unwrap().timestamp_sec, 1_791_640_536);
+
+        let huge_ts = br#"{"ts":1e30,"ip":"1.2.3.4","method":"GET","path":"/","status":200}"#;
+        assert_eq!(parse_line(huge_ts), Err(LineOutcome::Malformed));
+        let neg_huge_ts = br#"{"ts":-1e30,"ip":"1.2.3.4","method":"GET","path":"/","status":200}"#;
+        assert_eq!(parse_line(neg_huge_ts), Err(LineOutcome::Malformed));
+
+        let inf_req_time = br#"{"ts":1791640536,"ip":"1.2.3.4","method":"GET","path":"/","status":200,"request_time":1e308}"#;
+        assert_eq!(parse_line(inf_req_time).unwrap().latency_ms, None);
+        assert_eq!(parse_duration_str("1e308s", DurationUnit::Seconds), None);
     }
 }

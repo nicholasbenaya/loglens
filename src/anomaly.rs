@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -226,7 +227,11 @@ impl AnalysisReport {
                 let _ = writeln!(
                     out,
                     "{:<28} count={:<6} p50={:<8.3} p95={:<8.3} p99={:.3}",
-                    ep.endpoint, ep.count, ep.p50_ms, ep.p95_ms, ep.p99_ms
+                    sanitize_text(&ep.endpoint),
+                    ep.count,
+                    ep.p50_ms,
+                    ep.p95_ms,
+                    ep.p99_ms
                 );
             }
         }
@@ -252,7 +257,7 @@ impl AnalysisReport {
                 let _ = writeln!(
                     out,
                     "{:<18} [{}] reqs={} auth_fail={} (auth_routes={}) 404s={} distinct_paths={} probes={} | {}",
-                    ip.ip,
+                    sanitize_text(&ip.ip),
                     ip.categories.join(","),
                     ip.total_requests,
                     ip.auth_failures,
@@ -269,8 +274,32 @@ impl AnalysisReport {
     }
 }
 
+fn sanitize_text(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            let _ = write!(out, "{}", c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn span_secs(start_ts: i64, end_ts: i64) -> u64 {
+    let diff = (end_ts as i128 - start_ts as i128).max(0) as u128;
+    diff.saturating_add(1).min(u64::MAX as u128) as u64
+}
+
 fn round3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
+    if !v.is_finite() || v.abs() >= 1e12 {
+        v
+    } else {
+        (v * 1000.0).round() / 1000.0
+    }
 }
 
 fn compute_rps(total_requests: u64, per_sec: &HashMap<i64, u64>) -> RpsSummary {
@@ -292,7 +321,7 @@ fn compute_rps(total_requests: u64, per_sec: &HashMap<i64, u64>) -> RpsSummary {
         peak_rps = peak_rps.max(count);
     }
 
-    let duration_secs = max_ts.saturating_sub(min_ts).saturating_add(1) as u64;
+    let duration_secs = span_secs(min_ts, max_ts);
     let mean_rps = round3(total_requests as f64 / duration_secs as f64);
 
     RpsSummary {
@@ -355,7 +384,7 @@ fn detect_5xx_bursts(
     if per_sec_5xx.is_empty() {
         return Vec::new();
     }
-    let w = window_secs.max(1) as i64;
+    let w = window_secs.max(1) as u128;
     let threshold = burst_threshold.max(1);
 
     let mut points: Vec<(i64, u64)> = per_sec_5xx
@@ -370,9 +399,9 @@ fn detect_5xx_bursts(
     let mut sum = 0u64;
 
     for right in 0..points.len() {
-        sum += points[right].1;
-        while points[right].0 - points[left].0 >= w {
-            sum -= points[left].1;
+        sum = sum.saturating_add(points[right].1);
+        while left < right && (points[right].0 as i128 - points[left].0 as i128) as u128 >= w {
+            sum = sum.saturating_sub(points[left].1);
             left += 1;
         }
         if sum >= threshold {
@@ -388,7 +417,7 @@ fn detect_5xx_bursts(
     let (mut cur_l, mut cur_r, mut cur_peak) = raw_windows[0];
 
     for &(l, r, win_sum) in &raw_windows[1..] {
-        if points[l].0 <= points[cur_r].0 + 1 {
+        if (points[l].0 as i128) <= (points[cur_r].0 as i128) + 1 {
             cur_r = cur_r.max(r);
             cur_peak = cur_peak.max(win_sum);
         } else {
@@ -406,7 +435,7 @@ fn build_burst(slice: &[(i64, u64)], peak_window_5xx: u64) -> BurstWindow {
     let start_ts = slice.first().map(|p| p.0).unwrap_or(0);
     let end_ts = slice.last().map(|p| p.0).unwrap_or(start_ts);
     let count_5xx: u64 = slice.iter().map(|p| p.1).sum();
-    let duration_secs = end_ts.saturating_sub(start_ts).saturating_add(1) as u64;
+    let duration_secs = span_secs(start_ts, end_ts);
     BurstWindow {
         start_ts,
         end_ts,
@@ -534,16 +563,14 @@ fn detect_flagged_ips(
         .collect();
 
     flagged.sort_by(|a, b| {
-        let score_a = a.auth_failures
-            + a.auth_route_failures
-            + a.not_found_count
-            + a.sensitive_probe_hits * 5;
-        let score_b = b.auth_failures
-            + b.auth_route_failures
-            + b.not_found_count
-            + b.sensitive_probe_hits * 5;
-        score_b
-            .cmp(&score_a)
+        let score = |f: &FlaggedIp| {
+            f.auth_failures
+                .saturating_add(f.auth_route_failures)
+                .saturating_add(f.not_found_count)
+                .saturating_add(f.sensitive_probe_hits.saturating_mul(5))
+        };
+        score(b)
+            .cmp(&score(a))
             .then_with(|| b.total_requests.cmp(&a.total_requests))
             .then_with(|| a.ip.cmp(&b.ip))
     });
@@ -662,5 +689,31 @@ mod tests {
         assert!(by_ip["198.51.100.20"].categories.contains(&"scanner".to_string()));
         assert!(by_ip["198.51.100.30"].categories.contains(&"scanner".to_string()));
         assert!(!by_ip.contains_key("192.0.2.5"));
+    }
+
+    #[test]
+    fn handles_extreme_window_secs_timestamps_latencies_and_control_chars() {
+        for window in [i64::MAX as u64 + 1, u64::MAX] {
+            let mut acc = ChunkAcc::default();
+            acc.record(make_rec(i64::MIN, "10.0.0.1", "GET", "/ok\x1b[31m\nFAKE", 502, Some(1e306)));
+            acc.record(make_rec(i64::MAX, "10.0.0.2", "GET", "/.env", 503, Some(2.0)));
+            if let Some(ip) = acc.ips.get_mut("10.0.0.2") {
+                ip.sensitive_probe_hits = u64::MAX;
+            }
+            let cfg = AnalysisConfig {
+                window_secs: window,
+                burst_threshold: 1,
+                ..AnalysisConfig::default()
+            };
+            let report = acc.finalize(1, &cfg);
+            assert_eq!(report.bursts_5xx.len(), 2);
+            let json = report.render_json().expect("finite latency must serialize to JSON");
+            let roundtrip: AnalysisReport = serde_json::from_str(&json).expect("valid JSON");
+            assert_eq!(roundtrip.total_requests, 2);
+            let text = report.render_text();
+            assert!(!text.contains('\x1b'));
+            assert!(!text.contains("\nFAKE"));
+            assert!(text.contains(r"\u{1b}[31m\nFAKE"));
+        }
     }
 }

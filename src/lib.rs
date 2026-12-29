@@ -38,12 +38,19 @@ fn analyze_file_acc(path: &Path) -> io::Result<ChunkAcc> {
     let file = File::open(path).map_err(|e| {
         io::Error::new(e.kind(), format!("failed to open '{}': {e}", path.display()))
     })?;
-    let len = file.metadata()?.len();
-    if len == 0 {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() == 0 {
         return Ok(ChunkAcc::default());
     }
 
-    // SAFETY: File handle remains open for the lifetime of `mmap` and length is verified > 0.
+    // SAFETY: File handle remains open for `mmap` lifetime and metadata confirms a non-empty regular file.
+    // shortcut: mmap assumes the file is not concurrently truncated by another writer (which can raise SIGBUS).
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
         io::Error::new(e.kind(), format!("failed to mmap '{}': {e}", path.display()))
     })?;
